@@ -3,6 +3,7 @@ import type { Link } from "../../electron/linkStore";
 import LinkGlyph from "../components/LinkGlyph";
 import Toast from "../components/Toast";
 import OverflowMenu from "../components/OverflowMenu";
+import { useEnginePaused } from "../hooks/useEnginePaused";
 
 function formatDuration(ms?: number): string {
   if (!ms) return "";
@@ -53,6 +54,7 @@ export default function LinksPage({
   onEditLink: (link: Link) => void;
 }) {
   const [links, setLinks] = useState<Link[] | null>(null);
+  const [enginePaused, setEnginePaused] = useEnginePaused();
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [brokenUris, setBrokenUris] = useState<Set<string>>(new Set());
@@ -64,6 +66,7 @@ export default function LinksPage({
     { status: "loading"; title: string } | { status: "ready"; title: string; url: string } | { status: "error"; title: string; error: string } | null
   >(null);
   const [shareCopied, setShareCopied] = useState(false);
+  const [queueMessage, setQueueMessage] = useState<{ text: string; level: "info" | "warning" } | null>(null);
 
   useEffect(() => {
     refresh();
@@ -147,6 +150,15 @@ export default function LinksPage({
     }
   }
 
+  async function handleQueueNow(link: Link) {
+    const result = await window.linksAPI.queueLinkNow(link.id);
+    setQueueMessage(
+      result.ok
+        ? { text: `Added "${linkTitle(link)}" to your queue`, level: "info" }
+        : { text: result.error ?? "Couldn't add this link to your queue.", level: "warning" }
+    );
+  }
+
   async function handleCopyShareLink() {
     if (shareState?.status !== "ready") return;
     try {
@@ -159,6 +171,17 @@ export default function LinksPage({
       // isn't a dead end even if the one-click copy doesn't go through.
     }
   }
+
+  // Escape closes the share dialog, as people expect of any overlay.
+  const shareOpen = shareState !== null;
+  useEffect(() => {
+    if (!shareOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShareState(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [shareOpen]);
 
   function handleDrop(targetId: string) {
     if (!links || !draggedId || draggedId === targetId) {
@@ -205,10 +228,26 @@ export default function LinksPage({
           </button>
           <OverflowMenu
             ariaLabel="More actions"
-            items={[{ label: "Recheck for broken links", onClick: handleRecheckBroken }]}
+            items={[
+              {
+                label: enginePaused ? "Resume all links" : "Pause all links",
+                onClick: () => setEnginePaused(!enginePaused)
+              },
+              { label: "Recheck for broken links", onClick: handleRecheckBroken }
+            ]}
           />
         </div>
       </div>
+
+      {enginePaused && (
+        <div className="paused-banner" role="status">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><path d="M9 5v14M15 5v14" /></svg>
+          <span>All links are paused. Links won't add anything to your queue.</span>
+          <button className="btn" onClick={() => setEnginePaused(false)}>
+            Resume
+          </button>
+        </div>
+      )}
 
       {links === null && <p className="muted">Loading your links…</p>}
 
@@ -219,7 +258,7 @@ export default function LinksPage({
             Create one to keep two or more tracks playing in order, even on shuffle.
           </p>
           <button className="btn btn-primary" onClick={onCreateLink}>
-            Create A Link
+            Create a link
           </button>
         </div>
       )}
@@ -338,6 +377,7 @@ export default function LinksPage({
                     ariaLabel={`More actions for ${linkTitle(link)}`}
                     items={[
                       { label: "Edit", onClick: () => onEditLink(link) },
+                      { label: "Queue link", onClick: () => handleQueueNow(link) },
                       { label: "Share", onClick: () => handleShare(link) },
                       { label: "Delete", onClick: () => handleDelete(link), danger: true }
                     ]}
@@ -384,8 +424,10 @@ export default function LinksPage({
 
       {links !== null && links.length > 0 && (
         <p className="status-line">
-          <span className="status-dot" />
-          Watching {links.filter((l) => l.active).length} link{links.filter((l) => l.active).length === 1 ? "" : "s"} for shuffle
+          <span className={`status-dot${enginePaused ? " status-dot-paused" : ""}`} />
+          {enginePaused
+            ? "Paused"
+            : `Watching ${links.filter((l) => l.active).length} link${links.filter((l) => l.active).length === 1 ? "" : "s"} for shuffle`}
         </p>
       )}
 
@@ -402,9 +444,24 @@ export default function LinksPage({
         />
       )}
 
+      {queueMessage && (
+        <Toast
+          message={queueMessage.text}
+          level={queueMessage.level}
+          onDismiss={() => setQueueMessage(null)}
+          durationMs={4000}
+        />
+      )}
+
       {shareState && (
         <div className="share-overlay" onClick={() => setShareState(null)}>
-          <div className="share-dialog" onClick={(e) => e.stopPropagation()}>
+          <div
+            className="share-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Share ${shareState.title}`}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="share-dialog-header">
               <p className="share-dialog-title">Share "{shareState.title}"</p>
               <button

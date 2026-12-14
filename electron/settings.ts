@@ -8,6 +8,7 @@ interface Settings {
   showEngineNotifications: boolean;
   launchToTray: boolean;
   showUpdateNotifications: boolean;
+  linksPaused: boolean;
 }
 
 const DEFAULT_SETTINGS: Settings = {
@@ -15,7 +16,8 @@ const DEFAULT_SETTINGS: Settings = {
   minimizeToTray: true,
   showEngineNotifications: true,
   launchToTray: false,
-  showUpdateNotifications: true
+  showUpdateNotifications: true,
+  linksPaused: false
 };
 
 const SETTINGS_PATH = () => path.join(app.getPath("userData"), "settings.json");
@@ -79,7 +81,17 @@ export function setShowUpdateNotifications(value: boolean): void {
   writeSettings({ showUpdateNotifications: value });
 }
 
-/** For Export — everything except nothing (there's no per-machine-only setting stored here; launch-at-login lives in the OS's own login items, not this file). */
+// Deliberately not part of importSettings: whether links are paused is a
+// moment-to-moment choice on this device, not a preference to carry over.
+export function getLinksPaused(): boolean {
+  return readSettings().linksPaused;
+}
+
+export function setLinksPaused(value: boolean): void {
+  writeSettings({ linksPaused: value });
+}
+
+/** For Export — the whole file. linksPaused comes along but is ignored by importSettings, since it's a per-device choice (launch-at-login lives in the OS's own login items, not this file). */
 export function exportSettings(): Settings {
   return readSettings();
 }

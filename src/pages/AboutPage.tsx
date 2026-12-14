@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import logoUrl from "../assets/logo.png";
+import ReleaseNotes from "../components/ReleaseNotes";
 
 interface ReleaseNote {
   version: string;
@@ -131,7 +132,11 @@ export default function AboutPage() {
                     )}
                   </button>
                   <div className={`changelog-body-wrapper${isExpanded ? " expanded" : ""}`}>
-                    {release.body && <p className="changelog-body">{release.body}</p>}
+                    {release.body && (
+                      <div className="changelog-body">
+                        <ReleaseNotes body={release.body} />
+                      </div>
+                    )}
                   </div>
                 </div>
               );

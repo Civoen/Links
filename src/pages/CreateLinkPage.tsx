@@ -25,7 +25,7 @@ export default function CreateLinkPage({
   onCancel: () => void;
 }) {
   // prefillTracks/prefillTitle come from importing someone else's shared
-  // link (see App.tsx's "import:received" handling) — pre-fills the chain
+  // link (see App.tsx's collectPendingImport) — pre-fills the chain
   // exactly like editingLink does, but deliberately kept separate from it:
   // editingLink means "save updates an existing link by id", while an
   // import is always a brand new link, just starting from someone else's

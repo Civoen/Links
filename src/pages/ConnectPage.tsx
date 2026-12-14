@@ -3,7 +3,19 @@ import logoUrl from "../assets/logo.png";
 
 type Step = "loading" | "needsClientId" | "readyToConnect";
 
-export default function ConnectPage({ onConnected }: { onConnected: () => void }) {
+export default function ConnectPage({
+  onConnected,
+  pendingImportTitle
+}: {
+  onConnected: () => void;
+  pendingImportTitle?: string;
+}) {
+  const importNote = pendingImportTitle ? (
+    <div className="import-banner" style={{ textAlign: "left" }}>
+      Connect your Spotify account to finish importing "{pendingImportTitle}".
+    </div>
+  ) : null;
+
   const [step, setStep] = useState<Step>("loading");
   const [clientIdInput, setClientIdInput] = useState("");
   const [savingClientId, setSavingClientId] = useState(false);
@@ -54,6 +66,7 @@ export default function ConnectPage({ onConnected }: { onConnected: () => void }
       <div className="screen screen-centered">
         <div className="connect-card">
           <img className="connect-icon" src={logoUrl} alt="" />
+          {importNote}
 
           <h1 className="connect-title">Set up your own Spotify app</h1>
           <p className="connect-body">
@@ -101,6 +114,7 @@ export default function ConnectPage({ onConnected }: { onConnected: () => void }
     <div className="screen screen-centered">
       <div className="connect-card">
         <img className="connect-icon" src={logoUrl} alt="" />
+          {importNote}
 
         <h1 className="connect-title">Connect your Spotify account</h1>
         <p className="connect-body">

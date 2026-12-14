@@ -16,6 +16,7 @@ import {
   type Link
 } from "./linkStore";
 import { POLL_INTERVAL_MS } from "./config";
+import { recordLinkFired } from "./linkStatsStore";
 
 export type NotificationLevel = "info" | "warning";
 
@@ -112,6 +113,39 @@ let pollHandle: ReturnType<typeof setInterval> | null = null;
 let lastActionedTrackUri: string | null = null;
 const handledCorrections = new Set<string>();
 
+// "Pause all links" (from the tray or the app). While paused, the engine
+// keeps reading what's playing — so the Health page stays live — but
+// never touches the queue. Resuming sets settleOnNextTick: the first tick
+// afterwards treats whatever is playing and queued at that moment as
+// deliberate, and leaves it alone. Without that, pausing to queue a
+// track on its own would be undone on resume: correction would see the
+// track waiting without its predecessor and insert the predecessor anyway.
+let paused = false;
+let settleOnNextTick = false;
+
+export function isEnginePaused(): boolean {
+  return paused;
+}
+
+export function setEnginePaused(value: boolean) {
+  if (paused && !value) settleOnNextTick = true;
+  paused = value;
+}
+
+async function settleAfterResume(currentTrackUri: string | null) {
+  lastActionedTrackUri = currentTrackUri;
+  const queue = await getQueue();
+  for (const link of getLinks()) {
+    for (let i = 1; i < link.tracks.length; i++) {
+      if (isTrackInQueue(queue, link.tracks[i])) {
+        // Cleared again by correction itself once this successor
+        // actually plays, so the link works normally after that.
+        handledCorrections.add(`${link.id}:${i}`);
+      }
+    }
+  }
+}
+
 // Increments once per tick — used only to give a just-added track at
 // least one full tick of propagation time before verification starts
 // checking for it, so a same-tick "not there yet" read doesn't
@@ -151,7 +185,72 @@ const notedIdentityMatch = new Set<string>();
 // playing (see the top of handleForwardChaining) — once a track starts,
 // its "was it queued" bookkeeping is stale, and a future replay should
 // get a fresh check rather than being silently blocked by leftover state.
-const alreadyQueuedByUs = new Set<string>();
+//
+// Also pruned when a track has genuinely left the queue without being
+// seen playing (see pruneQueuedByUs) — e.g. the user pressed Spotify's
+// "Clear queue", or skipped past it faster than one poll. Before that,
+// such an entry lived forever: the next time its chain started,
+// forward-chaining skipped re-adding it ("already queued") and the chain
+// silently broke, and the orphan check kept warning about it.
+class QueuedByUsSet extends Set<string> {
+  readonly addedAt = new Map<string, number>();
+  readonly missedReads = new Map<string, number>();
+  // A track recorded under its link's URI can sit in the queue under a
+  // different URI (same recording released on an EP and an album — see
+  // "Round 9"). Pruning checks for either.
+  readonly presentAs = new Map<string, string>();
+
+  add(uri: string): this {
+    this.addedAt.set(uri, Date.now());
+    this.missedReads.delete(uri);
+    return super.add(uri);
+  }
+
+  addPresentAs(uri: string, queuedUri: string): this {
+    if (queuedUri !== uri) this.presentAs.set(uri, queuedUri);
+    return this.add(uri);
+  }
+
+  delete(uri: string): boolean {
+    this.addedAt.delete(uri);
+    this.missedReads.delete(uri);
+    this.presentAs.delete(uri);
+    return super.delete(uri);
+  }
+
+  clear(): void {
+    this.addedAt.clear();
+    this.missedReads.clear();
+    this.presentAs.clear();
+    super.clear();
+  }
+}
+const alreadyQueuedByUs = new QueuedByUsSet();
+
+// Spotify's queue read can lag a fresh add by a few seconds and is
+// occasionally flaky ("Round 6"), so an entry is only forgotten once it's
+// old enough to have shown up AND has been missing on consecutive reads.
+const QUEUED_PRUNE_MIN_AGE_MS = 15 * 1000;
+const QUEUED_PRUNE_MISSED_READS = 2;
+
+function pruneQueuedByUs(queueUris: string[]) {
+  const now = Date.now();
+  for (const uri of [...alreadyQueuedByUs]) {
+    const queuedUri = alreadyQueuedByUs.presentAs.get(uri) ?? uri;
+    if (queueUris.includes(uri) || queueUris.includes(queuedUri)) {
+      alreadyQueuedByUs.missedReads.delete(uri);
+      continue;
+    }
+    const age = now - (alreadyQueuedByUs.addedAt.get(uri) ?? now);
+    if (age < QUEUED_PRUNE_MIN_AGE_MS) continue;
+    const missed = (alreadyQueuedByUs.missedReads.get(uri) ?? 0) + 1;
+    if (missed >= QUEUED_PRUNE_MISSED_READS) {
+      alreadyQueuedByUs.delete(uri);
+    } else {
+      alreadyQueuedByUs.missedReads.set(uri, missed);
+    }
+  }
+}
 
 // The highest track index reached in each link, along with when that was
 // last updated — see "Round 13". Not a simple always-growing maximum
@@ -239,6 +338,15 @@ function safeNotify(message: string, level: NotificationLevel, linkId?: string, 
     onAction?.(message, level, linkId, kind);
   } catch (err) {
     console.error("[linkEngine] notification callback failed (core action still succeeded):", err);
+  }
+}
+
+/** Counts a successful action for a link's stats. A failure to save is logged, never allowed to look like the queue action itself failed. */
+function safeRecordFired(linkId: string) {
+  try {
+    recordLinkFired(linkId);
+  } catch (err) {
+    console.error("[linkEngine] couldn't save link stats (queue action still succeeded):", err);
   }
 }
 
@@ -341,6 +449,13 @@ async function tick() {
       observedAt: Date.now()
     };
 
+    if (paused) return;
+    if (settleOnNextTick) {
+      settleOnNextTick = false;
+      await settleAfterResume(state.trackUri ?? null);
+      return;
+    }
+
     if (!state.isPlaying || !state.trackUri) {
       consecutiveNotPlayingTicks++;
       if (consecutiveNotPlayingTicks >= STOPPED_CONFIRMATION_TICKS) {
@@ -372,6 +487,7 @@ async function tick() {
 
     const queue = await getQueue();
     const queueUris = queue.map((t) => t.uri);
+    pruneQueuedByUs(queueUris);
     checkForOrphanedLinks(state.trackUri, state.trackName, state.trackArtist, state.trackDurationMs, queueUris);
     await handleOutOfOrderCorrection(
       state.trackUri,
@@ -482,6 +598,8 @@ async function handleForwardChaining(
         registerPendingVerification(track.uri, track.name, link.id);
         queuedNames.push(track.name);
       }
+
+      if (queuedNames.length > 0) safeRecordFired(link.id);
 
       if (queuedNames.length === 1) {
         safeNotify(`Queued "${queuedNames[0]}" next`, "info", link.id);
@@ -676,9 +794,11 @@ async function handleOutOfOrderCorrection(
 
         if (successorIndex === 0) {
           await addToQueue(predecessor.uri);
-          alreadyQueuedByUs.add(successor.uri); // already genuinely in place — don't let forward-chaining duplicate it later
+          // already genuinely in place — don't let forward-chaining duplicate it later
+          alreadyQueuedByUs.addPresentAs(successor.uri, queue[successorIndex].uri);
           handledCorrections.add(correctionKey);
           registerPendingVerification(predecessor.uri, predecessor.name, link.id);
+          safeRecordFired(link.id);
           safeNotify(`Moved "${predecessor.name}" ahead of "${successor.name}"`, "info", link.id);
           continue;
         }
@@ -704,6 +824,7 @@ async function handleOutOfOrderCorrection(
 
         handledCorrections.add(correctionKey);
         registerPendingVerification(predecessor.uri, predecessor.name, link.id);
+        safeRecordFired(link.id);
         safeNotify(
           queuedNames.length === 2
             ? `Moved "${queuedNames[0]}" ahead of "${queuedNames[1]}" so they play together`
@@ -771,6 +892,44 @@ export async function revalidateOrphanWarnings(linkIds: string[]): Promise<void>
     if (!stillOrphaned) {
       safeNotify(`The tracks in "${describeLink(link)}" are no longer stuck in your queue.`, "info", link.id);
     }
+  }
+}
+
+/**
+ * "Queue link": queues a whole link right now, in order, on request. Lives
+ * here rather than calling Spotify directly so every track is recorded as
+ * queued by Links: when the first one plays, forward-chaining sees the
+ * rest are already waiting and doesn't add them a second time, and
+ * correction sees each predecessor already in place. Works while links
+ * are paused too, since it's an explicit choice rather than automatic.
+ */
+export async function queueLinkNow(linkId: string): Promise<{ ok: boolean; error?: string }> {
+  const link = getLinks().find((l) => l.id === linkId);
+  if (!link) return { ok: false, error: "That link no longer exists." };
+  if (isRateLimited()) {
+    return { ok: false, error: `Spotify has asked Links to slow down. Try again in about ${getRateLimitRemainingSeconds()}s.` };
+  }
+
+  let added = 0;
+  try {
+    for (const track of link.tracks) {
+      await addToQueue(track.uri);
+      alreadyQueuedByUs.add(track.uri);
+      added++;
+    }
+    safeRecordFired(link.id);
+    return { ok: true };
+  } catch (err) {
+    console.error(`[linkEngine] add link failed for ${link.id}:`, err);
+    const partly = added > 0 ? ` ${added} of ${link.tracks.length} tracks were added before it stopped.` : "";
+    if (err instanceof PremiumRequiredError) {
+      return { ok: false, error: `Adding to the queue needs Spotify Premium.${partly}` };
+    }
+    // Spotify answers 404 when no device is active to hold a queue.
+    if (err instanceof Error && err.message.endsWith(": 404")) {
+      return { ok: false, error: `Start playing something in Spotify first, then try again.${partly}` };
+    }
+    return { ok: false, error: `Couldn't add this link to your queue.${partly}` };
   }
 }
 

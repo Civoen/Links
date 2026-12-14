@@ -107,7 +107,7 @@ export default function HowItWorksPage({ onCreateLink }: { onCreateLink: () => v
       </div>
 
       <button className="btn btn-primary" onClick={onCreateLink}>
-        Create A Link
+        Create a link
       </button>
     </div>
   );

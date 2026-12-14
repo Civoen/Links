@@ -3,6 +3,7 @@ import fs from "fs";
 import path from "path";
 import { autoUpdater } from "electron-updater";
 import { getLinkStatus, setLinkStatus, clearLinkStatus } from "./linkStatusStore";
+import { getLinkStats, clearLinkStats } from "./linkStatsStore";
 import {
   startAuth,
   handleAuthCallback,
@@ -36,6 +37,9 @@ import {
   stopLinkEngine,
   getCurrentContext,
   revalidateOrphanWarnings,
+  setEnginePaused,
+  isEnginePaused,
+  queueLinkNow,
   type NotificationLevel
 } from "./linkEngine";
 import {
@@ -56,6 +60,8 @@ import {
   setLaunchToTray,
   getShowUpdateNotifications,
   setShowUpdateNotifications,
+  getLinksPaused,
+  setLinksPaused,
   exportSettings,
   importSettings
 } from "./settings";
@@ -144,30 +150,50 @@ function createWindow(startHidden = false) {
   });
 }
 
+function refreshTrayMenu() {
+  if (!tray) return;
+  const pausedNow = isEnginePaused();
+  tray.setToolTip(pausedNow ? "Links (paused)" : "Links");
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      {
+        label: "Open Links",
+        click: () => {
+          mainWindow?.show();
+          mainWindow?.focus();
+        }
+      },
+      {
+        label: "Pause all links",
+        type: "checkbox",
+        checked: pausedNow,
+        click: (item) => setLinksPausedEverywhere(item.checked)
+      },
+      { type: "separator" },
+      {
+        label: "Quit",
+        click: () => {
+          isQuitting = true;
+          app.quit();
+        }
+      }
+    ])
+  );
+}
+
+/** One place for pausing, whether from the tray or the app window, so the engine, saved setting, tray and window always agree. */
+function setLinksPausedEverywhere(value: boolean) {
+  setEnginePaused(value);
+  setLinksPaused(value);
+  refreshTrayMenu();
+  mainWindow?.webContents.send("engine:pausedChanged", value);
+}
+
 function createTray() {
   const iconPath = path.join(__dirname, "../build/tray-icon.png");
   const trayIcon = nativeImage.createFromPath(iconPath);
   tray = new Tray(trayIcon);
-  tray.setToolTip("Links");
-
-  const contextMenu = Menu.buildFromTemplate([
-    {
-      label: "Open Links",
-      click: () => {
-        mainWindow?.show();
-        mainWindow?.focus();
-      }
-    },
-    { type: "separator" },
-    {
-      label: "Quit",
-      click: () => {
-        isQuitting = true;
-        app.quit();
-      }
-    }
-  ]);
-  tray.setContextMenu(contextMenu);
+  refreshTrayMenu();
 
   tray.on("click", () => {
     if (mainWindow?.isVisible()) {
@@ -185,25 +211,37 @@ function createTray() {
  * carries the short id, not the full track list, to keep the URL itself
  * short and reliable) and hands it to the renderer to open on the Create
  * Link page, pre-filled but not yet saved — see App.tsx's handling of
- * the "import:received" event for why this deliberately doesn't save
+ * the import handling (collectPendingImport) for why this deliberately doesn't save
  * directly.
  */
+type ImportResult =
+  | { ok: true; title: string; tracks: TrackSummary[] }
+  | { ok: false; error: string };
+
+// Held here until the page collects it (see "import:takePending"), rather
+// than only pushed as an event. When Links isn't running and someone
+// clicks "Open in Links", the import arrives while the window is still
+// loading — a pushed event at that moment has no listener and is lost,
+// so the app opened but the shared link silently never appeared.
+let pendingImport: ImportResult | null = null;
+
 async function handleImportUrl(url: string) {
-  const id = new URL(url).searchParams.get("id");
+  let id: string | null = null;
+  try {
+    id = new URL(url).searchParams.get("id");
+  } catch {
+    return;
+  }
   if (!id) return;
 
   mainWindow?.show();
   mainWindow?.focus();
 
   const share = await fetchShare(id);
-  if (share) {
-    mainWindow?.webContents.send("import:received", { ok: true, title: share.title, tracks: share.tracks });
-  } else {
-    mainWindow?.webContents.send("import:received", {
-      ok: false,
-      error: "That shared link couldn't be loaded — it may have expired."
-    });
-  }
+  pendingImport = share
+    ? { ok: true, title: share.title, tracks: share.tracks }
+    : { ok: false, error: "That shared link couldn't be loaded. It may have expired." };
+  mainWindow?.webContents.send("import:available");
 }
 
 function registerProtocolHandling() {
@@ -475,14 +513,20 @@ function registerIpcHandlers() {
   ipcMain.handle("links:delete", (_event, id: string) => {
     deleteLink(id);
     clearLinkStatus(id);
+    clearLinkStats(id);
   });
   ipcMain.handle("links:clearAll", () => {
-    for (const link of getLinks()) clearLinkStatus(link.id);
+    for (const link of getLinks()) {
+      clearLinkStatus(link.id);
+      clearLinkStats(link.id);
+    }
     clearAllLinks();
   });
   ipcMain.handle("links:reorder", (_event, orderedIds: string[]) => reorderLinks(orderedIds));
 
   ipcMain.handle("links:getStatus", (_event, id: string) => getLinkStatus(id));
+  ipcMain.handle("links:getStats", (_event, id: string) => getLinkStats(id));
+  ipcMain.handle("links:queueNow", (_event, id: string) => queueLinkNow(id));
 
   ipcMain.handle("links:findDuplicate", (_event, tracks: TrackSummary[], excludeId?: string) =>
     findDuplicateLink(tracks, excludeId)
@@ -491,6 +535,16 @@ function registerIpcHandlers() {
   ipcMain.handle("links:createShare", (_event, title: string, tracks: TrackSummary[]) =>
     createShare(title, tracks)
   );
+
+  ipcMain.handle("engine:getPaused", () => isEnginePaused());
+  ipcMain.handle("engine:setPaused", (_event, value: boolean) => setLinksPausedEverywhere(value));
+
+  // Returns and clears the waiting import, so it's handled exactly once.
+  ipcMain.handle("import:takePending", () => {
+    const result = pendingImport;
+    pendingImport = null;
+    return result;
+  });
 
   ipcMain.handle("links:getBrokenTrackUris", () => [...brokenTrackUris]);
   ipcMain.handle("links:recheckBrokenTrackUris", async () => {
@@ -625,11 +679,20 @@ if (process.platform === "win32") {
 app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
 
+  // Restored before the engine starts, so a paused app never acts on its first tick.
+  setEnginePaused(getLinksPaused());
+
   registerProtocolHandling();
   registerIpcHandlers();
   setupAutoUpdater();
   createWindow(getLaunchToTray());
   createTray();
+
+  // On Windows and Linux, a links:// URL that launches the app (rather
+  // than reaching an already-running copy via "second-instance") arrives
+  // in this process's own command-line arguments.
+  const launchUrl = process.argv.find((arg) => arg.startsWith(`${PROTOCOL}://import`));
+  if (launchUrl) handleImportUrl(launchUrl);
 
   if (isConnected()) {
     startLinkEngine(notifyRendererOfEngineAction, notifyRendererOfTick);

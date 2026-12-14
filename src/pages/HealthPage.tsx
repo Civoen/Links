@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { Link } from "../../electron/linkStore";
 import type { LinkStatus } from "../../electron/linkStatusStore";
 import EngineHeartbeat from "../components/EngineHeartbeat";
+import { useEnginePaused } from "../hooks/useEnginePaused";
 
 function linkTitle(link: Link): string {
   if (link.title) return link.title;
@@ -39,6 +40,7 @@ interface LinkHealth {
   link: Link;
   brokenCount: number;
   status: LinkStatus | null;
+  stats: { firedCount: number; lastFiredAt: number | null };
 }
 
 interface CurrentContext {
@@ -52,6 +54,7 @@ export default function HealthPage() {
   const [health, setHealth] = useState<LinkHealth[] | null>(null);
   const [context, setContext] = useState<CurrentContext | null>(null);
   const [recheckingId, setRecheckingId] = useState<string | null>(null);
+  const [enginePaused] = useEnginePaused();
 
   useEffect(() => {
     refresh();
@@ -77,7 +80,8 @@ export default function HealthPage() {
       links.map(async (link) => ({
         link,
         brokenCount: link.tracks.filter((t) => brokenUris.includes(t.uri)).length,
-        status: await window.linksAPI.getLinkStatus(link.id)
+        status: await window.linksAPI.getLinkStatus(link.id),
+        stats: await window.linksAPI.getLinkStats(link.id)
       }))
     );
 
@@ -110,7 +114,9 @@ export default function HealthPage() {
       <EngineHeartbeat />
 
       <p className="health-context-line">
-        {!context || !context.isPlaying
+        {enginePaused
+          ? "All links are paused. Resume from the Links page or the tray menu."
+          : !context || !context.isPlaying
           ? "Nothing is currently playing."
           : `Currently watching ${describeContextType(context.contextType)}, shuffle ${context.shuffle ? "on" : "off"}.`}
       </p>
@@ -133,7 +139,7 @@ export default function HealthPage() {
       )}
 
       <div className="health-list">
-        {health?.map(({ link, brokenCount, status }) => {
+        {health?.map(({ link, brokenCount, status, stats }) => {
           const covers = uniqueCovers(link);
           const hasBroken = brokenCount > 0;
           const hasWarning = !hasBroken && status?.level === "warning";
@@ -173,7 +179,14 @@ export default function HealthPage() {
                   </p>
                 ) : (
                   <p className="health-item-status health-item-status-muted">
-                    Hasn't been played yet this session
+                    Hasn't been played yet
+                  </p>
+                )}
+
+                {stats.firedCount > 0 && (
+                  <p className="health-item-stats">
+                    Kept together {stats.firedCount} time{stats.firedCount === 1 ? "" : "s"}
+                    {stats.lastFiredAt ? ` · ${formatTimestamp(stats.lastFiredAt)}` : ""}
                   </p>
                 )}
               </div>

@@ -102,6 +102,10 @@ const linksAPI = {
     message: string;
     updatedAt: number;
   } | null> => ipcRenderer.invoke("links:getStatus", linkId),
+  getLinkStats: (linkId: string): Promise<{ firedCount: number; lastFiredAt: number | null }> =>
+    ipcRenderer.invoke("links:getStats", linkId),
+  queueLinkNow: (linkId: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke("links:queueNow", linkId),
   onNewNotification: (callback: (notification: EngineNotification) => void): (() => void) => {
     const listener = (_event: unknown, notification: EngineNotification) => callback(notification);
     ipcRenderer.on("notifications:new", listener);
@@ -145,15 +149,29 @@ const linksAPI = {
     tracks: TrackSummary[]
   ): Promise<{ ok: boolean; url?: string; error?: string }> =>
     ipcRenderer.invoke("links:createShare", title, tracks),
-  onImportReceived: (
-    callback: (result: { ok: boolean; title?: string; tracks?: TrackSummary[]; error?: string }) => void
-  ): (() => void) => {
-    const listener = (_event: unknown, result: any) => callback(result);
-    ipcRenderer.on("import:received", listener);
+  getEnginePaused: (): Promise<boolean> => ipcRenderer.invoke("engine:getPaused"),
+  setEnginePaused: (value: boolean): Promise<void> => ipcRenderer.invoke("engine:setPaused", value),
+  onEnginePausedChanged: (callback: (paused: boolean) => void): (() => void) => {
+    const listener = (_event: unknown, paused: boolean) => callback(paused);
+    ipcRenderer.on("engine:pausedChanged", listener);
     return () => {
-      ipcRenderer.removeListener("import:received", listener);
+      ipcRenderer.removeListener("engine:pausedChanged", listener);
     };
   },
+  /** Fires when a shared link has been fetched and is waiting; collect it with takePendingImport. */
+  onImportAvailable: (callback: () => void): (() => void) => {
+    const listener = () => callback();
+    ipcRenderer.on("import:available", listener);
+    return () => {
+      ipcRenderer.removeListener("import:available", listener);
+    };
+  },
+  takePendingImport: (): Promise<{
+    ok: boolean;
+    title?: string;
+    tracks?: TrackSummary[];
+    error?: string;
+  } | null> => ipcRenderer.invoke("import:takePending"),
   getBrokenTrackUris: (): Promise<string[]> => ipcRenderer.invoke("links:getBrokenTrackUris"),
   recheckBrokenTrackUris: (): Promise<string[]> =>
     ipcRenderer.invoke("links:recheckBrokenTrackUris"),

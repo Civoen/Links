@@ -20,6 +20,9 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<SidebarSection>("links");
   const [editingLink, setEditingLink] = useState<Link | null>(null);
   const [importedDraft, setImportedDraft] = useState<{ title: string; tracks: TrackSummary[] } | null>(null);
+  // Bumped per import so Create Link remounts with the new tracks, even if
+  // it was already open (it only reads its pre-filled tracks on mount).
+  const [importKey, setImportKey] = useState(0);
   const [engineNotification, setEngineNotification] = useState<EngineNotification | null>(null);
   const [hasUnseenUpdate, setHasUnseenUpdate] = useState(false);
 
@@ -65,15 +68,24 @@ export default function App() {
     // with the shared tracks already in place, so whoever's importing it
     // gets to review, reorder, or edit before it becomes a real saved
     // link of their own, exactly like starting from scratch but pre-filled.
-    const unsubscribeImport = window.linksAPI.onImportReceived((result) => {
+    //
+    // Collected rather than only pushed: when "Open in Links" launches the
+    // app from closed, the import is ready before this page has loaded, so
+    // it's checked once on mount as well as whenever a new one arrives.
+    async function collectPendingImport() {
+      const result = await window.linksAPI.takePendingImport();
+      if (!result) return;
       if (result.ok && result.tracks) {
         setEditingLink(null);
         setImportedDraft({ title: result.title ?? "", tracks: result.tracks });
+        setImportKey((k) => k + 1);
         setActiveSection("create");
       } else {
         setEngineNotification({ message: result.error ?? "That shared link couldn't be loaded.", level: "warning" });
       }
-    });
+    }
+    collectPendingImport();
+    const unsubscribeImport = window.linksAPI.onImportAvailable(collectPendingImport);
 
     return () => {
       unsubscribeAuth();
@@ -113,7 +125,10 @@ export default function App() {
   );
 
   if (screen === "connect") {
-    return <ConnectPage onConnected={() => setScreen("shell")} />;
+    // An import that arrives before Spotify is connected is kept in
+    // importedDraft (with Create Link already selected), so it opens
+    // automatically once connecting finishes; the page just says so.
+    return <ConnectPage onConnected={() => setScreen("shell")} pendingImportTitle={importedDraft?.title} />;
   }
 
   return (
@@ -136,6 +151,7 @@ export default function App() {
       <div className="app-shell-content">
         {activeSection === "create" && (
           <CreateLinkPage
+            key={importKey}
             editingLink={editingLink ?? undefined}
             prefillTitle={importedDraft?.title}
             prefillTracks={importedDraft?.tracks}
